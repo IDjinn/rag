@@ -19,6 +19,8 @@ struct Live {
     /// Created by `begin()`; headers may print before any bar exists.
     yarn: Mutex<Option<Yarn>>,
     tokens: AtomicU64,
+    /// Spinner line for the background GitHub sync.
+    gh: Mutex<Option<ProgressBar>>,
 }
 
 /// Yarn-style UI: one persistent header spinner (`➤ ⠙ rag index …`) plus one
@@ -41,6 +43,7 @@ struct Plain {
     tokens: u64,
     batches: u32,
     started: Instant,
+    gh_last: Option<Instant>,
 }
 
 /// Human-readable rate, e.g. `1.2k tok/s`; `0 tok/s` before any time passes.
@@ -83,7 +86,7 @@ impl Progress {
         Progress {
             live,
             silent: false,
-            plain: Mutex::new(Plain { phase: "", total: 0, tokens: 0, batches: 0, started: Instant::now() }),
+            plain: Mutex::new(Plain { phase: "", total: 0, tokens: 0, batches: 0, started: Instant::now(), gh_last: None }),
         }
     }
 
@@ -93,7 +96,7 @@ impl Progress {
         Progress {
             live: None,
             silent: true,
-            plain: Mutex::new(Plain { phase: "", total: 0, tokens: 0, batches: 0, started: Instant::now() }),
+            plain: Mutex::new(Plain { phase: "", total: 0, tokens: 0, batches: 0, started: Instant::now(), gh_last: None }),
         }
     }
 
@@ -103,7 +106,7 @@ impl Progress {
         Progress {
             live: Some(Live::new(multi)),
             silent: false,
-            plain: Mutex::new(Plain { phase: "", total: 0, tokens: 0, batches: 0, started: Instant::now() }),
+            plain: Mutex::new(Plain { phase: "", total: 0, tokens: 0, batches: 0, started: Instant::now(), gh_last: None }),
         }
     }
 
@@ -114,7 +117,9 @@ impl Progress {
             return;
         }
         match &self.live {
-            Some(_) => eprintln!("{line}"),
+            Some(l) => {
+                let _ = l.multi.println(line);
+            }
             None => eprintln!("[rag] {line}"),
         }
     }
@@ -124,15 +129,25 @@ impl Progress {
     pub fn begin(&self, total_files: u64, total_chunks: u64) {
         {
             let mut p = lock(&self.plain);
-            p.total = total_chunks;
-            p.started = Instant::now();
+            if p.total == 0 {
+                p.started = Instant::now();
+            }
+            p.total += total_chunks;
         }
         if let Some(l) = &self.live {
+            let mut yarn = lock(&l.yarn);
+            // A later stage (GitHub documents) adds to the running totals.
+            if let Some(y) = yarn.as_mut() {
+                y.total_files += total_files;
+                y.total_chunks += total_chunks;
+                y.refresh_header();
+                return;
+            }
             let header = l.multi.add(ProgressBar::new_spinner());
             header.set_style(files_style());
             header.enable_steady_tick(Duration::from_millis(120));
             header.set_message("rag index");
-            *lock(&l.yarn) = Some(Yarn {
+            *yarn = Some(Yarn {
                 header,
                 tier: String::new(),
                 total_files,
@@ -142,6 +157,49 @@ impl Progress {
                 active_name: String::new(),
                 started: Instant::now(),
             });
+        }
+    }
+
+    /// Status of the background GitHub sync (safe to call from worker threads).
+    /// Live: one spinner line; plain: a line at most every two seconds.
+    pub fn github(&self, msg: &str) {
+        if self.silent {
+            return;
+        }
+        match &self.live {
+            Some(l) => {
+                let mut g = lock(&l.gh);
+                let bar = g.get_or_insert_with(|| {
+                    let b = l.multi.add(ProgressBar::new_spinner());
+                    b.set_style(file_style());
+                    b.enable_steady_tick(Duration::from_millis(120));
+                    b
+                });
+                bar.set_message(format!("GitHub — {msg}"));
+            }
+            None => {
+                let mut p = lock(&self.plain);
+                if p.gh_last.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                    p.gh_last = Some(Instant::now());
+                    eprintln!("[rag] github: {msg}");
+                }
+            }
+        }
+    }
+
+    /// The GitHub sync finished (or failed).
+    pub fn github_done(&self, msg: &str) {
+        if self.silent {
+            return;
+        }
+        match &self.live {
+            Some(l) => match lock(&l.gh).take() {
+                Some(bar) => bar.finish_with_message(format!("✔ GitHub — {msg}")),
+                None => {
+                    let _ = l.multi.println(format!("GitHub — {msg}"));
+                }
+            },
+            None => eprintln!("[rag] github: {msg}"),
         }
     }
 
@@ -286,13 +344,16 @@ impl Yarn {
 
 impl Live {
     fn new(multi: MultiProgress) -> Self {
-        Live { multi, yarn: Mutex::new(None), tokens: AtomicU64::new(0) }
+        Live { multi, yarn: Mutex::new(None), tokens: AtomicU64::new(0), gh: Mutex::new(None) }
     }
 }
 
 impl Drop for Progress {
     fn drop(&mut self) {
         if let Some(l) = self.live.take() {
+            if let Some(bar) = l.gh.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                bar.finish_and_clear();
+            }
             if let Some(mut y) = l.yarn.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()) {
                 if let Some(bar) = y.active.take() {
                     bar.finish_with_message(format!("✔ {}", y.active_name));
@@ -349,7 +410,26 @@ mod tests {
         prog.batch(4, 100, "src/a.rs");
         prog.file_done(1);
         prog.window_done(4);
+        prog.github("listing");
+        prog.github_done("done");
         prog.finish();
+    }
+
+    #[test]
+    fn begin_is_additive_across_stages() {
+        let buf = Arc::new(Mutex::new(String::new()));
+        let target = ProgressDrawTarget::term_like(Box::new(FakeTerm { buf: buf.clone() }));
+        let prog = Progress::new_for_term(MultiProgress::with_draw_target(target));
+        prog.begin(2, 10);
+        prog.github("fetching: 1/4");
+        prog.begin(3, 20);
+        std::thread::sleep(Duration::from_millis(300));
+        prog.batch(5, 10, "a.rs");
+        prog.github_done("ok");
+        prog.finish();
+        let out = lock(&buf).clone();
+        assert!(out.contains("5/30 chunks"), "{out:?}");
+        assert!(out.contains("GitHub"), "{out:?}");
     }
 
     #[test]

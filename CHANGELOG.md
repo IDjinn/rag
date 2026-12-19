@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## 0.9.0 — 2026-12-18
+
+### Changed
+
+- **Parallel GitHub sync** — issues, PRs, discussions and the wiki are listed
+  at the same time, and issue/PR details (comments, commits, reviews) are
+  fetched with up to `index.github.concurrency` (default 8) `gh` calls in
+  flight instead of one by one.
+- **GitHub sync overlaps embedding** — `rag index` syncs GitHub in the
+  background while the root's own files embed; the GitHub documents are
+  embedded as soon as the sync finishes, so network time and embedding time no
+  longer add up.
+- **GitHub progress** — a live `GitHub — fetching issue/PR details: n/N` line
+  (throttled plain lines with `--no-progress`) and a summary when it ends.
+
 ## 0.8.1 — 2026-11-02
 
 ### Changed

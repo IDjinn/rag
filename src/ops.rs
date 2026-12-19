@@ -246,29 +246,22 @@ pub(crate) async fn index_run(opts: IndexOpts) -> Result<IndexOutcome> {
     let gh_settings = &config::settings().index.github;
     let mut all_files = files::walk(&root, !no_ignore);
     let modules = modules::Rules::for_root(&config::settings().index, &root).active;
+    let prog = Arc::new(if quiet { Progress::silent() } else { Progress::new(no_progress) });
     let mut github_line = String::new();
+    // Explicit runs sync GitHub on a blocking thread while the root's own files
+    // embed, so network time and embedding time overlap. Dry runs and
+    // background refreshes only read the cached documents.
+    let mut gh_task = None;
     if gh_settings.enabled {
         if github && !dry_run {
-            if !quiet {
-                eprintln!("[rag] fetching GitHub metadata (issues, PRs, discussions, wiki)…");
-            }
-            match github::sync(&root, &index_dir, gh_settings) {
-                Ok(Some(gh)) => {
-                    github_line = format!(
-                        "\n- **GitHub {}:** {} issue(s), {} PR(s), {} discussion(s), {} wiki page(s) — {} document(s) fetched/rendered, {} removed",
-                        gh.repo, gh.issues, gh.pulls, gh.discussions, gh.wiki_pages, gh.changed, gh.removed
-                    );
-                    for warning in &gh.warnings {
-                        github_line.push_str(&format!("\n- **GitHub warning:** {warning}"));
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => github_line = format!("\n- **GitHub warning:** {e:#}"),
-            }
+            let (r, d, c, p) = (root.clone(), index_dir.clone(), gh_settings.clone(), prog.clone());
+            gh_task = Some(tokio::task::spawn_blocking(move || github::sync(&r, &d, &c, &|m: &str| p.github(m))));
+        } else {
+            all_files.extend(github::cached_files(&index_dir));
         }
-        all_files.extend(github::cached_files(&index_dir));
     }
-    if all_files.is_empty() {
+    let deferred_github = gh_task.is_some();
+    if all_files.is_empty() && !deferred_github {
         return Ok(IndexOutcome {
             report: format!("No indexable files found under `{root_str}`."),
             changed: false,
@@ -288,8 +281,6 @@ pub(crate) async fn index_run(opts: IndexOpts) -> Result<IndexOutcome> {
         });
     }
 
-    let prog = if quiet { Progress::silent() } else { Progress::new(no_progress) };
-
     let store = Store::for_root(&root);
     // One index run per root at a time: a manual tool call and the background
     // auto-refresh both rebuild from the previous index's vectors, so
@@ -302,7 +293,7 @@ pub(crate) async fn index_run(opts: IndexOpts) -> Result<IndexOutcome> {
 
     // Up-to-date fast path before any network I/O: idle auto-refresh ticks
     // must not touch LM Studio or rewrite vectors.bin.
-    if old.as_ref().is_some_and(|o| !has_changes(o, &all_files, old_dim)) {
+    if !deferred_github && old.as_ref().is_some_and(|o| !has_changes(o, &all_files, old_dim)) {
         prog.finish();
         return Ok(IndexOutcome {
             report: format!(
@@ -343,15 +334,6 @@ pub(crate) async fn index_run(opts: IndexOpts) -> Result<IndexOutcome> {
     // (new rel, old rel the vectors came from) — classified as moved vs
     // copied once the run knows which old paths survived.
     let mut reuse_log: Vec<(String, String)> = Vec::new();
-    let removed = old
-        .as_ref()
-        .map(|o| {
-            o.files
-                .keys()
-                .filter(|k| !all_files.iter().any(|f| &f.rel == *k))
-                .count() as u64
-        })
-        .unwrap_or(0);
 
     let mut data = IndexData {
         version: 1,
@@ -367,56 +349,111 @@ pub(crate) async fn index_run(opts: IndexOpts) -> Result<IndexOutcome> {
     let mut counters = EmbedCounters::default();
     let mut rows_since_checkpoint = 0usize;
     let mut last_index_ms = 0u64;
+    let mut chunk_base = 0u64;
+    let window_target = (batch.max(1) * concurrency.max(1)).max(64) * 2;
+    let mut gh_files: Vec<DiscoveredFile> = Vec::new();
 
-    // Pass 1 (both tiers upfront): unchanged files are copied straight over,
-    // so the embedding totals below are exact file counts and close estimates
-    // for chunks.
-    let mut pending: [Vec<&DiscoveredFile>; 2] = [Vec::new(), Vec::new()];
-    for (ti, tier) in [Tier::P0, Tier::P1].into_iter().enumerate() {
-        for f in all_files.iter().filter(|f| f.tier == tier) {
-            if let Some(entry) = old.as_ref().and_then(|o| o.files.get(&f.rel)) {
-                if files::same_state((entry.mtime_ms, entry.size), (f.mtime_ms, f.size)) && old_dim > 0 && entry.tier == f.tier {
-                    copy_old_rows(old_rows, entry, old_dim, &mut vectors);
-                    let mut e = entry.clone();
-                    e.vec_offset = data.vector_count;
-                    data.vector_count += e.chunk_count;
-                    data.files.insert(f.rel.clone(), e);
-                    counters.skipped += 1;
-                    continue;
+    // Stage 0 embeds the root's own files while the GitHub sync runs in the
+    // background (network wait overlaps embedding); stage 1 embeds the GitHub
+    // documents once the sync has written them.
+    for stage in 0..2 {
+        if stage == 1 {
+            let Some(task) = gh_task.take() else { break };
+            match task.await {
+                Ok(Ok(Some(gh))) => {
+                    github_line = format!(
+                        "\n- **GitHub {}:** {} issue(s), {} PR(s), {} discussion(s), {} wiki page(s) — {} document(s) fetched/rendered, {} removed",
+                        gh.repo, gh.issues, gh.pulls, gh.discussions, gh.wiki_pages, gh.changed, gh.removed
+                    );
+                    for warning in &gh.warnings {
+                        github_line.push_str(&format!("\n- **GitHub warning:** {warning}"));
+                    }
+                    prog.github_done(&format!(
+                        "{} issue(s), {} PR(s), {} discussion(s), {} wiki page(s)",
+                        gh.issues, gh.pulls, gh.discussions, gh.wiki_pages
+                    ));
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => {
+                    github_line = format!("\n- **GitHub warning:** {e:#}");
+                    prog.github_done(&format!("failed: {e:#}"));
+                }
+                Err(e) => github_line = format!("\n- **GitHub warning:** sync task failed: {e}"),
+            }
+            gh_files = github::cached_files(&index_dir);
+        }
+        let stage_files: &[DiscoveredFile] = if stage == 0 { &all_files } else { &gh_files };
+
+        // Pass 1 (both tiers upfront): unchanged files are copied straight over,
+        // so the embedding totals below are exact file counts and close estimates
+        // for chunks.
+        let mut pending: [Vec<&DiscoveredFile>; 2] = [Vec::new(), Vec::new()];
+        let mut skipped_here = 0u64;
+        for (ti, tier) in [Tier::P0, Tier::P1].into_iter().enumerate() {
+            for f in stage_files.iter().filter(|f| f.tier == tier) {
+                if let Some(entry) = old.as_ref().and_then(|o| o.files.get(&f.rel)) {
+                    if files::same_state((entry.mtime_ms, entry.size), (f.mtime_ms, f.size)) && old_dim > 0 && entry.tier == f.tier {
+                        copy_old_rows(old_rows, entry, old_dim, &mut vectors);
+                        let mut e = entry.clone();
+                        e.vec_offset = data.vector_count;
+                        data.vector_count += e.chunk_count;
+                        data.files.insert(f.rel.clone(), e);
+                        counters.skipped += 1;
+                        skipped_here += 1;
+                        continue;
+                    }
+                }
+                pending[ti].push(f);
+            }
+        }
+
+        let total_pending: u64 = pending.iter().map(|v| v.len() as u64).sum();
+        let total_est: u64 = pending.iter().flat_map(|v| v.iter()).map(|f| est_chunks(f.size)).sum();
+        prog.header(&format!(
+            "{}{skipped_here} unchanged · {total_pending} to embed (~{total_est} chunks)",
+            if stage == 1 { "GitHub documents: " } else { "" },
+        ));
+        if total_pending > 0 {
+            prog.begin(total_pending, total_est);
+        }
+
+        // Pass 2: windows of files per tier, embedded with bounded concurrency.
+        for (ti, tier) in [Tier::P0, Tier::P1].into_iter().enumerate() {
+            if pending[ti].is_empty() {
+                continue;
+            }
+            prog.phase(
+                tier,
+                pending[ti].len() as u64,
+                pending[ti].iter().map(|f| est_chunks(f.size)).sum(),
+            );
+            let mut window: Vec<&DiscoveredFile> = Vec::new();
+            let mut window_est = 0usize;
+            for f in pending[ti].drain(..) {
+                window.push(f);
+                window_est += (f.size as usize / config::settings().index.chunk_target_chars).max(1);
+                if window_est >= window_target {
+                    let (ms, staged) = embed_and_commit(
+                        &window, tier, &mut data, &mut vectors, old_rows, old_dim,
+                        &old_by_hash, &mut reuse_log,
+                        &client, &model, batch, concurrency, &prog, chunk_base, &mut counters,
+                    )
+                    .await?;
+                    last_index_ms += ms;
+                    chunk_base += staged as u64;
+                    prog.file_done(window.len() as u64);
+                    prog.window_done(chunk_base);
+                    rows_since_checkpoint += window_est * data.dim.max(1);
+                    if rows_since_checkpoint > 25_000 {
+                        let _store_guard = lock_store(&locks);
+                        store.save(&data, &vectors)?; // checkpoint: crash keeps committed work
+                        rows_since_checkpoint = 0;
+                    }
+                    window.clear();
+                    window_est = 0;
                 }
             }
-            pending[ti].push(f);
-        }
-    }
-
-    let total_pending: u64 = pending.iter().map(|v| v.len() as u64).sum();
-    let total_est: u64 = pending.iter().flat_map(|v| v.iter()).map(|f| est_chunks(f.size)).sum();
-    prog.header(&format!(
-        "{} unchanged · {} to embed (~{total_est} chunks) · {removed} removed",
-        counters.skipped, total_pending,
-    ));
-    if total_pending > 0 {
-        prog.begin(total_pending, total_est);
-    }
-
-    // Pass 2: windows of files per tier, embedded with bounded concurrency.
-    let window_target = (batch.max(1) * concurrency.max(1)).max(64) * 2;
-    let mut chunk_base = 0u64;
-    for (ti, tier) in [Tier::P0, Tier::P1].into_iter().enumerate() {
-        if pending[ti].is_empty() {
-            continue;
-        }
-        prog.phase(
-            tier,
-            pending[ti].len() as u64,
-            pending[ti].iter().map(|f| est_chunks(f.size)).sum(),
-        );
-        let mut window: Vec<&DiscoveredFile> = Vec::new();
-        let mut window_est = 0usize;
-        for f in pending[ti].drain(..) {
-            window.push(f);
-            window_est += (f.size as usize / config::settings().index.chunk_target_chars).max(1);
-            if window_est >= window_target {
+            if !window.is_empty() {
                 let (ms, staged) = embed_and_commit(
                     &window, tier, &mut data, &mut vectors, old_rows, old_dim,
                     &old_by_hash, &mut reuse_log,
@@ -427,28 +464,33 @@ pub(crate) async fn index_run(opts: IndexOpts) -> Result<IndexOutcome> {
                 chunk_base += staged as u64;
                 prog.file_done(window.len() as u64);
                 prog.window_done(chunk_base);
-                rows_since_checkpoint += window_est * data.dim.max(1);
-                if rows_since_checkpoint > 25_000 {
-                    let _store_guard = lock_store(&locks);
-                    store.save(&data, &vectors)?; // checkpoint: crash keeps committed work
-                    rows_since_checkpoint = 0;
-                }
-                window.clear();
-                window_est = 0;
             }
         }
-        if !window.is_empty() {
-            let (ms, staged) = embed_and_commit(
-                &window, tier, &mut data, &mut vectors, old_rows, old_dim,
-                &old_by_hash, &mut reuse_log,
-                &client, &model, batch, concurrency, &prog, chunk_base, &mut counters,
-            )
-            .await?;
-            last_index_ms += ms;
-            chunk_base += staged as u64;
-            prog.file_done(window.len() as u64);
-            prog.window_done(chunk_base);
-        }
+    }
+
+    let removed = old
+        .as_ref()
+        .map(|o| {
+            let live: std::collections::HashSet<&str> =
+                all_files.iter().chain(gh_files.iter()).map(|f| f.rel.as_str()).collect();
+            o.files.keys().filter(|k| !live.contains(k.as_str())).count() as u64
+        })
+        .unwrap_or(0);
+    // A synced run could only know now that nothing changed: write nothing.
+    if deferred_github && old.is_some() && counters.embedded_files == 0 && counters.reused == 0 && removed == 0 {
+        prog.finish();
+        return Ok(IndexOutcome {
+            report: format!(
+                "## rag index — up to date\n\n\
+                 - **Root:** {root_str}\n\
+                 - Nothing changed since the last index ({} file(s) checked). No embeddings, nothing written.{github_line}",
+                all_files.len() + gh_files.len()
+            ),
+            changed: false,
+            embedded_files: 0,
+            reused_files: 0,
+            removed: 0,
+        });
     }
 
     data.vector_count = if data.dim > 0 { vectors.len() / data.dim } else { 0 };

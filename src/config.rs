@@ -94,11 +94,13 @@ pub struct GithubSettings {
     pub pulls: bool,
     pub discussions: bool,
     pub wiki: bool,
+    /// Parallel `gh` calls while fetching issue/PR details.
+    pub concurrency: usize,
 }
 
 impl Default for GithubSettings {
     fn default() -> Self {
-        Self { enabled: true, issues: true, pulls: true, discussions: true, wiki: true }
+        Self { enabled: true, issues: true, pulls: true, discussions: true, wiki: true, concurrency: 8 }
     }
 }
 

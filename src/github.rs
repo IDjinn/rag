@@ -24,7 +24,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
+use rayon::prelude::*;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 /// Root-relative prefix of the materialized documents (`<index>/github-meta/`).
@@ -236,6 +238,10 @@ fn gh_pages(path: &str) -> Result<Vec<Value>> {
     }
 }
 
+fn joined<T>(h: std::thread::ScopedJoinHandle<'_, Result<T>>) -> Result<T> {
+    h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("worker thread panicked")))
+}
+
 fn s(v: &Value, key: &str) -> String {
     v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
@@ -347,25 +353,36 @@ fn commit_from(v: &Value) -> CommitRef {
     }
 }
 
-/// Issues and PRs without their details: one listing per 100 items.
-fn fetch_lists(repo: &Repo, cfg: &GithubSettings, warnings: &mut Vec<String>) -> BTreeMap<u64, Thread> {
-    let base = format!("repos/{}/{}", repo.owner, repo.name);
-    let mut threads: BTreeMap<u64, Thread> = BTreeMap::new();
-    if cfg.issues {
-        let items = soft(gh_pages(&format!("{base}/issues?state=all")), "issues", warnings);
-        for v in items.iter().filter(|v| v.get("pull_request").is_none()) {
-            let t = issue_from(v);
-            threads.insert(t.number, t);
-        }
+/// Progress sink: called with a short status line from worker threads.
+pub type Notify<'a> = &'a (dyn Fn(&str) + Sync);
+
+/// Fetches the details of many items with up to `workers` `gh` calls in
+/// flight. Each worker collects its own warnings; they are merged in order.
+fn fetch_batch(repo: &Repo, items: Vec<&mut Thread>, workers: usize, label: &str, notify: Notify, warnings: &mut Vec<String>) {
+    let total = items.len();
+    if total == 0 {
+        return;
     }
-    if cfg.pulls {
-        let items = soft(gh_pages(&format!("{base}/pulls?state=all")), "pulls", warnings);
-        for v in &items {
-            let t = pull_from(v);
-            threads.insert(t.number, t);
-        }
-    }
-    threads
+    let done = AtomicUsize::new(0);
+    let run = |items: Vec<&mut Thread>| -> Vec<Vec<String>> {
+        items
+            .into_par_iter()
+            .with_max_len(1)
+            .map(|t| {
+                let mut local = Vec::new();
+                fetch_details(repo, t, &mut local);
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                notify(&format!("{label}: {n}/{total}"));
+                local
+            })
+            .collect()
+    };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(workers.clamp(1, 32).min(total)).build();
+    let results = match pool {
+        Ok(pool) => pool.install(|| run(items)),
+        Err(_) => run(items),
+    };
+    warnings.extend(results.into_iter().flatten());
 }
 
 /// Comments, inline review comments, reviews and commits of one item.
@@ -813,7 +830,7 @@ fn prune(dir: &Path, base: &Path, keep: &HashSet<String>) {
 /// Items whose `updated_at`, title or state match their signature are not
 /// fetched again; an item whose reverse relations moved (someone closed or
 /// mentioned it) is fetched and re-rendered even if it did not change itself.
-pub fn sync(root: &Path, index_dir: &Path, cfg: &GithubSettings) -> Result<Option<SyncReport>> {
+pub fn sync(root: &Path, index_dir: &Path, cfg: &GithubSettings, notify: Notify) -> Result<Option<SyncReport>> {
     if !cfg.enabled {
         return Ok(None);
     }
@@ -822,12 +839,32 @@ pub fn sync(root: &Path, index_dir: &Path, cfg: &GithubSettings) -> Result<Optio
     let old = load_sigs(index_dir, &repo);
     let dir = index_dir.join(DIR);
 
-    // 1. Listings are cheap; details only for items whose signature moved.
-    let mut threads = if cfg.issues || cfg.pulls {
-        fetch_lists(&repo, cfg, &mut warnings)
-    } else {
-        BTreeMap::new()
-    };
+    // 1. Listings, discussions and the wiki are independent: fetch them at once.
+    let base = format!("repos/{}/{}", repo.owner, repo.name);
+    notify("listing issues, PRs, discussions and wiki");
+    let (issues_r, pulls_r, disc_r, wiki_r) = std::thread::scope(|sc| {
+        let hi = sc.spawn(|| if cfg.issues { gh_pages(&format!("{base}/issues?state=all")) } else { Ok(Vec::new()) });
+        let hp = sc.spawn(|| if cfg.pulls { gh_pages(&format!("{base}/pulls?state=all")) } else { Ok(Vec::new()) });
+        let hd = sc.spawn(|| if cfg.discussions { fetch_discussions(&repo) } else { Ok(Vec::new()) });
+        let hw = sc.spawn(|| if cfg.wiki { fetch_wiki(index_dir, &repo) } else { Ok(Vec::new()) });
+        (joined(hi), joined(hp), joined(hd), joined(hw))
+    });
+    let mut threads: BTreeMap<u64, Thread> = BTreeMap::new();
+    for v in soft(issues_r, "issues", &mut warnings).iter().filter(|v| v.get("pull_request").is_none()) {
+        let t = issue_from(v);
+        threads.insert(t.number, t);
+    }
+    for v in &soft(pulls_r, "pulls", &mut warnings) {
+        let t = pull_from(v);
+        threads.insert(t.number, t);
+    }
+    let discussions = soft(disc_r, "discussions", &mut warnings);
+    let wiki = soft(wiki_r, "wiki", &mut warnings);
+    notify(&format!("{} issues/PRs, {} discussions, {} wiki pages listed", threads.len(), discussions.len(), wiki.len()));
+
+    // 2. Details (comments, commits, reviews) only for items whose signature
+    // moved, many `gh` calls at a time.
+    let mut todo: Vec<&mut Thread> = Vec::new();
     for t in threads.values_mut() {
         match old.items.get(&t.rel()) {
             Some(p) if p.updated == t.updated && p.title == t.title && p.state == t.state => {
@@ -835,14 +872,15 @@ pub fn sync(root: &Path, index_dir: &Path, cfg: &GithubSettings) -> Result<Optio
                 t.refs = p.refs.clone();
                 t.tree = p.tree.clone();
             }
-            _ => fetch_details(&repo, t, &mut warnings),
+            _ => todo.push(t),
         }
     }
+    fetch_batch(&repo, todo, cfg.concurrency, "fetching issue/PR details", notify, &mut warnings);
     link(&mut threads);
 
-    // 2. Items whose reverse relations changed, or whose file went missing, are re-rendered too.
+    // 3. Items whose reverse relations changed, or whose file went missing, are re-rendered too.
     let (closed_by, referenced_by) = reverse_links(&threads);
-    let mut moved: Vec<u64> = Vec::new();
+    let mut moved: HashSet<u64> = HashSet::new();
     for t in threads.values() {
         if t.detailed {
             continue;
@@ -850,28 +888,13 @@ pub fn sync(root: &Path, index_dir: &Path, cfg: &GithubSettings) -> Result<Optio
         let relations = relations_of(t.number, &closed_by, &referenced_by);
         let stale = old.items.get(&t.rel()).is_none_or(|p| p.relations != relations) || !dir.join(t.rel()).is_file();
         if stale {
-            moved.push(t.number);
+            moved.insert(t.number);
         }
     }
-    for n in moved {
-        if let Some(t) = threads.get_mut(&n) {
-            fetch_details(&repo, t, &mut warnings);
-        }
-    }
+    let todo: Vec<&mut Thread> = threads.values_mut().filter(|t| moved.contains(&t.number)).collect();
+    fetch_batch(&repo, todo, cfg.concurrency, "refreshing linked items", notify, &mut warnings);
     link(&mut threads);
     let (closed_by, referenced_by) = reverse_links(&threads);
-
-    // 3. Discussions: rendered only when their `updatedAt` moved.
-    let discussions = if cfg.discussions {
-        soft(fetch_discussions(&repo), "discussions", &mut warnings)
-    } else {
-        Vec::new()
-    };
-    let wiki = if cfg.wiki {
-        soft(fetch_wiki(index_dir, &repo), "wiki", &mut warnings)
-    } else {
-        Vec::new()
-    };
 
     // 4. Signatures and the documents that need writing.
     let empty = BTreeSet::new();
@@ -922,6 +945,7 @@ pub fn sync(root: &Path, index_dir: &Path, cfg: &GithubSettings) -> Result<Optio
     let issues = threads.values().filter(|t| !t.is_pr).count();
     let pulls = threads.len() - issues;
 
+    notify("writing documents");
     // 5. Write what changed; everything else keeps its file and its vectors.
     let mut keep: HashSet<String> = HashSet::new();
     for rel in sigs.items.keys() {
